@@ -9,7 +9,10 @@ PENDING_MAX = 50
 SCRATCH_ROOTS = ["/tmp", os.path.join(HOME, "tmp")]
 
 INTERP_RE = re.compile(r"^(python[\d.]*|node|perl|ruby|bash|sh|zsh|dash)$")
-# cheap pre-filter: commands that can't contain anything guarded skip analysis
+# cheap pre-filter: commands matching neither regex skip analysis.
+# commands that may write files: only edit parts make them interesting (a parse problem
+# in one of these is left to settings rules instead of asking)
+EDIT_INTEREST_RE = re.compile(r">|(^|[^\w.-])(sed|tee|perl)(\s|$)")
 INTEREST_RE = re.compile(
     r"(^|[^\w.-])(sudo|rm|rmdir|docker|podman|ssh|git|python[\d.]*|node|perl|ruby|bash|sh|zsh|dash)(\s|$|;|\))"
     r"|(^|[\s;&|(])\.?\.?/[\w./-]+")
@@ -46,6 +49,8 @@ EXEC_WRAPPERS = {"nohup", "nice", "ionice", "time", "command", "exec", "stdbuf",
                  "env", "timeout", "xargs", "watch", "flock", "setsid"}
 SHELLS = {"bash", "sh", "zsh", "dash", "fish"}
 GUARDED = {"sudo", "rm", "rmdir"}
+EDIT_TOOLS = {"Edit": "file_path", "Write": "file_path", "MultiEdit": "file_path",
+              "NotebookEdit": "notebook_path"}
 GLOB_CHARS = set("*?[")
 OPS = {";", "&&", "||", "|", "|&", "&", "(", ")", "\n"}
 

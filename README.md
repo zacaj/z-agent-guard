@@ -2,7 +2,7 @@
 
 A permission guard for Claude Code's Bash tool. It runs as a hook, understands the
 commands it's asked about (compound commands, `sudo`, wrappers, ssh, containers, script
-files, git), remembers your approvals as hand-editable rules, and lets you grant things
+files, git, file edits), remembers your approvals as hand-editable rules, and lets you grant things
 from your prompt instead of clicking through prompts.
 
 Stdlib-only Python 3. Full reference: [docs/z-agent-guard.md](docs/z-agent-guard.md).
@@ -21,6 +21,7 @@ breaks down quickly:
 | `docker run --rm -e X=1 -p 80:80 img` | Every new env var or port is a new prompt; a `docker run *` rule also allows `--privileged -v /:/host`. | Container rules keep only what matters for safety (privileges, mounts, devices, caps, user, image, command) and match piece by piece. |
 | `ssh nas 'docker ps; sudo systemctl restart x'` | `ssh *` approves anything on any host. | The remote command is parsed like a local one and rules are scoped to that host, which is recognized across IPs, tailscale names and ssh aliases (via `ssh -G` and known_hosts). |
 | Compound commands: `cd x && make && sudo make install` | Each subcommand needs its own rule; one prompt approves all of it. | Split into parts; only unknown parts ask, and the prompt says which part and how it differs from the closest approved rule. |
+| `sed -i 's/a/b/' x.conf`, `cat > f <<EOF`, `cmd \| tee log` | Edit rules don't apply to Bash; a `sed -i *` pattern can't say *which files*. | Edit/Write tool calls and `sed -i`/`perl -i`/`>`/`tee` share one set of path rules: edits inside the project or a tmp dir are allowed, others ask once and are remembered per folder. |
 | "Commit that" / "push it" | `git commit`/`git push` are always allowed or always prompt. | Typing **Commit**, **Push**, **Rebase**… capitalized mid-sentence authorizes that git operation for the turn; force pushes, `branch -D`, `stash drop`… still ask. |
 | "Let it run docker for the rest of this session" | Only "always allow" (permanent) or per-call. | Session grants from the prompt: a prompt containing just `[docker run*$]*` or `Commit*` is recorded and never shown to the agent. `-*` revokes. |
 | Same command fine in one project/container/host, not another | Rules are global (or per settings file). | Every rule can be scoped by session, project folder (or parent), and environment (`host`, a container, an ssh host). Most specific rule wins; `deny` always wins. |
@@ -80,7 +81,7 @@ section of `~/.claude/settings.json`, and remove broad `sudo`/`rm`/`git`/`ssh`/`
 entries from its `permissions.ask` list (an `ask` there overrides the hook's `allow`).
 Changes apply to running sessions.
 
-The starter config ([examples/config](examples/config)) has no machine-specific rules, only
+The starter config ([examples/config](examples/config)) has no machine-specific rules: it has
 `deny` rules for the obvious disasters:
 
 - `rm` of `/`, base system folders (`/etc`, `/usr`, `/var`, …), `~`, `~/src` or the project root
@@ -88,6 +89,9 @@ The starter config ([examples/config](examples/config)) has no machine-specific 
 - `sudo find … -exec/-delete/-fprint`
 - `sudo mkfs*`, `wipefs`, `fdisk`, `parted`, … and `sudo dd … of=/dev/…`
 - `sudo chmod/chown/chgrp -R` on a base folder or `~`
+
+and `allow` edit rules for files inside the project, any tmp dir and Claude Code's memory
+folders. `tools/importSettings.py` copies your settings' `Edit(…)` entries into edit rules.
 
 Everything else starts out as "ask once, then remember". Add ssh host aliases or extra
 read-only sudo commands in `config.json`. Details, config reference and migration from

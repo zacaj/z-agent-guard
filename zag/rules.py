@@ -128,6 +128,44 @@ def globToRegex(pattern):
     return r"(?:\s.*\s|\s)".join(one(t) for t in pattern.split(" ** "))
 
 
+def pathMatches(pattern, path):
+    """Path globs for edit rules: '*' = within one path segment, '**' = any depth,
+    a trailing '/**' also matches the folder itself; 're:' = regex."""
+    if pattern.startswith("re:"):
+        return textMatches(pattern, path)
+    rx, i = "", 0
+    while i < len(pattern):
+        if pattern.startswith("/**", i) and i + 3 == len(pattern):
+            rx, i = rx + "(?:/.*)?", i + 3
+        elif pattern.startswith("**", i):
+            rx, i = rx + ".*", i + 2
+        elif pattern[i] == "*":
+            rx, i = rx + "[^/]*", i + 1
+        elif pattern[i] == "?":
+            rx, i = rx + "[^/]", i + 1
+        else:
+            rx, i = rx + re.escape(pattern[i]), i + 1
+    return re.fullmatch(rx, path, re.S) is not None
+
+
+_realPrefixCache = {}
+
+
+def realPrefix(pattern):
+    """The glob with its leading literal folder resolved (rules written with a symlinked
+    path like ~/Documents/** still match the real files they point at)."""
+    if pattern.startswith("re:") or not pattern.startswith("/"):
+        return pattern
+    if pattern not in _realPrefixCache:
+        cut = min([i for i, c in enumerate(pattern) if c in "*?["] + [len(pattern)])
+        head = pattern[:cut]
+        d = head if head.endswith("/") else os.path.dirname(head)
+        real = os.path.realpath(d) if d else d
+        _realPrefixCache[pattern] = (real.rstrip("/") + "/" + pattern[len(d):].lstrip("/")) \
+            if real and real != d.rstrip("/") else pattern
+    return _realPrefixCache[pattern]
+
+
 def containerMatches(pattern, key):
     """Piece-wise: same head, every flag/mount in the command matches one of the rule's
     flag patterns, image matches, command matches."""
@@ -179,13 +217,15 @@ def ruleMatches(rule, part, session, project):
     if rule.get("kind") != part.kind or not scopeMatches(rule, session, project, part.env):
         return False
     # sudo parts need an explicit "sudo": true; a sudo rule also covers the non-sudo form
-    if part.kind in ("script", "inline", "pkill") and part.sudo and not rule.get("sudo"):
+    if part.kind in ("script", "inline", "pkill", "edit") and part.sudo and not rule.get("sudo"):
         return False
     if part.kind == "script" and rule.get("sha", "*") not in ("*", part.sha):
         return False
     match = expandPlaceholders(rule.get("match", ""), project)
     if part.kind == "container":
         return containerMatches(match, part.match)
+    if part.kind == "edit":
+        return pathMatches(match, part.match) or pathMatches(realPrefix(match), part.match)
     return textMatches(match, part.match)
 
 
@@ -197,6 +237,10 @@ def specificity(rule):
     env = rule.get("env") or "*"
     envSpec = 0 if env == "*" else (1 if ("*" in env or env.startswith("re:")) else 2)
     m = rule.get("match", "")
+    if rule.get("kind") == "edit":
+        # path globs aren't comparable by length ({project}/** vs **/.env): an ask matching
+        # at the same session/path/env level wins over an allow
+        return (sessionSpec, pathSpec, envSpec, (0, 0))
     literal = len(m.replace("*", ""))
     if m.startswith("re:") or m.endswith("*$"):
         matchSpec = (0, literal)
@@ -314,6 +358,13 @@ def proposeRule(part, session, project):
         rule.update(sudo=True, preview=part.preview)
     elif part.kind == "pkill":
         rule["sudo"] = True
+    elif part.kind == "edit":
+        # the file's folder (one level); widen to "/**" or narrow to the file by editing
+        proj = (project or "").rstrip("/")
+        rule["match"] = "{project}/**" if proj and part.match.startswith(proj + "/") \
+            else (os.path.dirname(part.match.rstrip("/")) or "") + "/*"
+        if part.sudo:
+            rule["sudo"] = True
     rule.update(session=session, path=project, env=part.env or currentEnv(), at=nowText(),
                 # informational only: survives widening session/path to "*"
                 **{"from": f"{currentEnv()} {project} session {session[:8]}"})

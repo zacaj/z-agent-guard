@@ -113,23 +113,24 @@ def splitCommands(toks):
 
 
 def stripRedirects(words):
-    """Drop remaining redirections (> file, < file, 2> file). Returns (words, writesFile)."""
-    out, skip, writes = [], False, False
+    """Drop remaining redirections (> file, < file, 2> file). Returns (words, targets):
+    the files written by > / >> / &> (not /dev/*, not >&N fd copies)."""
+    out, skip, targets = [], False, []
     for k, w in enumerate(words):
         if skip:
             skip = False
             continue
-        if re.fullmatch(r"(>>?|<<?<?|>&|<&|&>>?)", w):
+        if re.fullmatch(r"(>>?|<<?<?|>&|<&|&>>?|>\|)", w):
             if out and re.fullmatch(r"\d+", out[-1]) and k > 0 and words[k - 1] == out[-1]:
                 out.pop()  # "2 >" from "2>file"
             target = words[k + 1] if k + 1 < len(words) else ""
-            if (w.startswith(">") or w.startswith("&")) and target != "/dev/null" \
-                    and not re.fullmatch(r"\d+", target):
-                writes = True
+            if (w.startswith(">") or w.startswith("&")) and target \
+                    and not target.startswith("/dev/") and not re.fullmatch(r"\d+|-", target):
+                targets.append(target)
             skip = True
             continue
         out.append(w)
-    return out, writes
+    return out, targets
 
 
 def joinWords(words):

@@ -22,12 +22,12 @@ import os
 import re
 import sys
 
-from .defaults import INTEREST_RE
+from .defaults import EDIT_INTEREST_RE, EDIT_TOOLS, INTEREST_RE
 from .util import nowText, projectOf, short
 from .parse import Ask
-from .rules import REVIVED, USED_RULES, explainPart, lookup, proposeRule
+from .rules import REVIVED, USED_RULES, explainPart, lookup, proposeRule, ruleIdentity
 from .storage import Lock, RulesFileError, emptyRules, learnApproval, loadArchive, loadRecovery, loadRules, openRules, prunePending, recordPending, recordUsage, reviveRules, rulesFileWarning, saveRecovery, saveRules
-from .analyze import Ctx, Part, analyzeScript
+from .analyze import Ctx, Part, addEdit, analyzeScript
 from .grants import gitAuthFrom, handlePrompt, lastUserPrompt
 
 
@@ -55,7 +55,7 @@ def decide(cmd, cwd, session="", data=None, gitAuth=()):
     REVIVED.clear()
     data = data if data is not None else loadRules()
     grant = data.get("grants", {}).get(session, {})
-    if not INTEREST_RE.search(cmd) and not grant.get("cmds"):
+    if not INTEREST_RE.search(cmd) and not EDIT_INTEREST_RE.search(cmd) and not grant.get("cmds"):
         return None, "nothing guarded", []
     project = projectOf(cwd)
     ctx = Ctx(cwd)
@@ -66,6 +66,10 @@ def decide(cmd, cwd, session="", data=None, gitAuth=()):
     try:
         analyzeScript(cmd, ctx)
     except Ask as e:
+        if not INTEREST_RE.search(cmd) and not grant.get("cmds"):
+            # only of interest for its file writes: a parse problem there isn't worth a
+            # prompt the guard wouldn't have made before edit rules existed
+            return None, f"agent guard: {e}; left to rules", []
         whole = Part("cmd", re.sub(r"\s+", " ", cmd).strip(), str(e))
         d = lookup(data["rules"], whole, session, project)
         if d == "deny":
@@ -75,7 +79,35 @@ def decide(cmd, cwd, session="", data=None, gitAuth=()):
         return "ask", f"agent guard: {e}", [] if d == "ask" else [proposeRule(whole, session, project)]
     except Exception as e:  # any bug -> ask, never allow
         return "ask", f"agent guard error: {type(e).__name__}: {e}", []
+    if not INTEREST_RE.search(cmd) and not grant.get("cmds"):
+        # only of interest for its file writes: judge just those, the rest is left to
+        # settings rules as before
+        if not any(p.kind == "edit" for p in ctx.parts):
+            return None, "nothing guarded", []
+        if any(p.kind != "edit" for p in ctx.parts):
+            ctx.parts = [p for p in ctx.parts if p.kind == "edit"]
+            ctx.allTrivial = False
+    return judgeParts(ctx, data, cmd)
 
+
+def decideEdit(tool, path, cwd, session="", data=None):
+    """Edit/Write/NotebookEdit tool call: one edit part for its file."""
+    USED_RULES.clear()
+    REVIVED.clear()
+    data = data if data is not None else loadRules()
+    ctx = Ctx(cwd)
+    ctx.rules, ctx.session, ctx.project = data["rules"], session, projectOf(cwd)
+    try:
+        addEdit(path or "", ctx, how=tool)
+    except Ask as e:
+        return "ask", f"agent guard: {e}", []
+    except Exception as e:  # any bug -> ask, never allow
+        return "ask", f"agent guard error: {type(e).__name__}: {e}", []
+    return judgeParts(ctx, data, f"{tool} {path}")
+
+
+def judgeParts(ctx, data, cmd):
+    session, project = ctx.session, ctx.project
     asks, proposals, seen = [], [], set()
     for part in ctx.parts:
         if (part.kind, part.match, part.sha, part.env) in seen:
@@ -96,7 +128,9 @@ def decide(cmd, cwd, session="", data=None, gitAuth=()):
         else:
             why = explainPart(part, data["rules"], session, project)
             asks.append(part.desc + (f" ({why})" if why else ""))
-            proposals.append(proposeRule(part, session, project))
+            prop = proposeRule(part, session, project)
+            if not any(ruleIdentity(q) == ruleIdentity(prop) for q in proposals):
+                proposals.append(prop)
     for why, part in ctx.gitAsks:
         asks.append(why)
         if part is not None:
@@ -110,11 +144,19 @@ def decide(cmd, cwd, session="", data=None, gitAuth=()):
 
 
 def handlePre(data):
-    cmd = (data.get("tool_input") or {}).get("command", "")
+    tool = data.get("tool_name", "Bash")
+    ti = data.get("tool_input") or {}
+    if tool == "Bash":
+        cmd = ti.get("command", "")
+        run = lambda rules, auth: decide(cmd, data.get("cwd"), session, rules, auth)  # noqa: E731
+    else:
+        path = ti.get(EDIT_TOOLS.get(tool, "file_path"), "")
+        cmd = f"{tool} {path}"
+        run = lambda rules, auth: decideEdit(tool, path, data.get("cwd"), session, rules)  # noqa: E731
     session = data.get("session_id", "")
     tid = data.get("tool_use_id")
     gitAuth = gitAuthFrom(*lastUserPrompt(data.get("transcript_path"))) \
-        if re.search(r"\bgit\b", cmd) else set()
+        if tool == "Bash" and re.search(r"\bgit\b", cmd) else set()
     with Lock():
         rules, err = openRules()
     if err and data.get("permission_mode") == "bypassPermissions":
@@ -122,7 +164,7 @@ def handlePre(data):
     if err:
         # unusable rules file: ask about everything, but still record what we'd propose
         # so an approval now can be learned once the file is fixed
-        _, reason, proposals = decide(cmd, data.get("cwd"), session, emptyRules(), gitAuth)
+        _, reason, proposals = run(emptyRules(), gitAuth)
         decision = "ask"
         reason = rulesFileWarning(err) + (reason or "")
         if proposals and tid:
@@ -133,7 +175,7 @@ def handlePre(data):
                 rec["pending"] = prunePending(rec["pending"])
                 saveRecovery(rec)
     else:
-        decision, reason, proposals = decide(cmd, data.get("cwd"), session, rules, gitAuth)
+        decision, reason, proposals = run(rules, gitAuth)
         reviveRules(list(REVIVED))
         recordUsage(list(USED_RULES))
         if decision == "ask" and data.get("permission_mode") == "bypassPermissions":
@@ -197,7 +239,7 @@ def main():
     if data.get("hook_event_name") == "UserPromptSubmit":
         handlePrompt(data)
         return
-    if data.get("tool_name") != "Bash":
+    if data.get("tool_name") != "Bash" and data.get("tool_name") not in EDIT_TOOLS:
         return
     if data.get("hook_event_name", "").startswith("PostToolUse"):
         handlePost(data)

@@ -202,6 +202,66 @@ class TestGitRules(GuardTest):
         self.assertEqual(hook.decide("git push origin x", "/", "S", storage.loadRules(), {"push"})[0], "deny")
 
 
+SEED = [{"decision": "allow", "kind": "edit", "match": "{project}/**", "session": "*", "path": "/"},
+        {"decision": "allow", "kind": "edit", "match": "re:.*/tmp/.+", "session": "*", "path": "/"}]
+
+
+class TestEdit(GuardTest):
+    def setUp(self):
+        super().setUp()
+        self.proj = tempfile.mkdtemp(prefix="zag-proj-")
+        with open(os.path.join(self.proj, "a.txt"), "w"):
+            pass
+        self.writeRules(SEED + [{"decision": "ask", "kind": "edit", "match": "**/.env", "session": "*", "path": "/"},
+                                {"decision": "deny", "kind": "edit", "match": "{home}/.ssh/**", "sudo": True,
+                                 "session": "*", "path": "/", "env": "*"}])
+
+    def d(self, cmd):
+        return self.decide(cmd, cwd=self.proj)
+
+    def tool(self, path, name="Edit"):
+        return hook.decideEdit(name, path, self.proj, "S", storage.loadRules())[0]
+
+    def test_tools(self):
+        self.assertEqual(self.tool(os.path.join(self.proj, "a.txt")), "allow")
+        self.assertEqual(self.tool("/etc/hosts", "Write"), "ask")
+        self.assertEqual(self.tool(os.path.join(self.proj, ".env")), "ask")  # ask wins the tie
+        self.assertEqual(self.tool(os.path.expanduser("~/.ssh/config")), "deny")
+
+    def test_bash_editors(self):
+        for c in ["sed -i 's/a/b/' a.txt", "sed -i.bak -e s/a/b/ a.txt", "perl -pi -e 's/a/b/' a.txt",
+                  "echo x > a.txt", "echo x >> new.txt 2>&1", "ls | tee -a a.txt", "echo x > /tmp/q/r",
+                  "sed -i s/a/b/ *.txt"]:
+            self.assertEqual(self.d(c), "allow", c)
+        for c in ["sed -i s/a/b/ /etc/hosts", "echo x > /etc/x", "ls | tee /etc/x",
+                  "sed -i 's/a/b/e' a.txt", "perl -pi -e 'system(\"id\")' a.txt",
+                  "sudo sed -i s/a/b/ a.txt", "sed -i s/a/b/ $X"]:
+            self.assertIn(self.d(c), ("ask", None), c)
+        self.assertEqual(self.d("sudo sed -i s/a/b/ a.txt"), "ask")  # seed has no sudo: true
+        self.assertEqual(self.d("echo x > ~/.ssh/authorized_keys"), "deny")
+        self.assertIsNone(self.d("sed s/a/b/ a.txt"))  # no -i: not an edit, left to settings
+        self.assertIsNone(self.d("make 2>&1 >/dev/null"))  # no file written: left to settings
+
+    def test_symlink_judged_by_target(self):
+        link = os.path.join(self.proj, "hosts")
+        os.symlink("/etc/hosts", link)
+        self.assertEqual(self.d("echo x > hosts"), "ask")
+
+    def test_rule_through_symlinked_folder(self):
+        real = tempfile.mkdtemp(prefix="zag-real-")
+        link = os.path.join(self.dir, "docs")
+        os.symlink(real, link)
+        self.writeRules([{"decision": "allow", "kind": "edit", "match": link + "/**", "session": "*", "path": "/"}])
+        self.assertEqual(self.tool(os.path.join(link, "a.md")), "allow")
+        self.assertEqual(self.tool(os.path.join(real, "a.md")), "allow")
+
+    def test_proposals(self):
+        _, _, props = hook.decide("echo x > /etc/foo/bar", self.proj, "S", storage.loadRules())
+        self.assertEqual([p["match"] for p in props], ["/etc/foo/*"])
+        _, _, props = hook.decide("sed -i s/a/b/ /opt/x/1 /opt/x/2", self.proj, "S", storage.loadRules())
+        self.assertEqual(len(props), 1)
+
+
 class TestPromptGrants(GuardTest):
     def prompt(self, text):
         return self.run_(grants.handlePrompt, {"prompt": text, "session_id": "S"})

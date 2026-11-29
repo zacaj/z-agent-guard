@@ -1,4 +1,5 @@
 """z-agent-guard: analyze (moved verbatim from the single-file hook)."""
+import glob
 import os
 import re
 
@@ -121,6 +122,142 @@ def isUnderRoot(path):
         parent = os.path.realpath(os.path.dirname(norm))
         full = os.path.join(parent, os.path.basename(norm))
     return any(full.startswith(r + "/") for r in realRoots()) or belowTmp(full)
+
+
+def addEdit(path, ctx, sudo=False, how="edit"):
+    """Edit part(s) for a file written by a command or tool. Globs expand locally. A target
+    the guard can't resolve ($VAR, unknown cwd) is left to settings rules, as before edit
+    rules existed; under sudo it asks."""
+    try:
+        p = absPath(path, ctx)
+        paths = [p]
+        if set(p) & GLOB_CHARS:
+            paths = [] if ctx.remote else sorted(glob.glob(p))
+            if not paths:
+                raise Ask(f"{how} target {p} is a glob the guard can't expand")
+    except Ask:
+        if sudo:
+            raise
+        ctx.allTrivial = False
+        return
+    if ctx.remote and not sudo:
+        ctx.allTrivial = False  # remote file writes: left to the ssh rules
+        return
+    for p in paths:
+        if not ctx.remote:
+            # judge the real file: a symlink can't dodge a deny on its target
+            p = os.path.realpath(p) if os.path.lexists(p) else \
+                os.path.join(os.path.realpath(os.path.dirname(p)), os.path.basename(p))
+        ctx.parts.append(Part("edit", p, f"{'sudo ' if sudo else ''}{how} of {p}",
+                              sudo=True if sudo else None))
+
+
+SED_ARG_OPTS = {"-e", "-f", "-l", "--expression", "--file", "--line-length"}
+# sed commands that run shell commands or write other files (e, s///e, w, W)
+SED_RISKY_RE = re.compile(r"(^|[;{}\n])\s*([\d,$!~+]*|/[^/]*/[IM]*)\s*[ewW]\b"
+                          r"|\bs(.).*?\3.*?\3[gpIiMm\d]*[ewW]")
+PERL_RISKY_RE = re.compile(r"\b(system|exec|qx|open|unlink|rename|require|do|eval|fork|kill|"
+                           r"chmod|chown|mkdir|rmdir|symlink|link|utime|truncate|syscall|glob|"
+                           r"use|BEGIN|END|sysopen|readpipe)\b|`|s(.).*?\2.*?\2\w*e")
+
+
+def checkEditCmd(name, args, ctx, sudo=False, words=None):
+    """sed -i / perl -i / tee: the files they write become edit parts. Returns False when
+    it isn't an in-place edit (left to the normal handling)."""
+    files, code, risky = [], None, False
+    if name == "tee":
+        files = [a for a in args if not a.startswith("-") or a == "-"]
+        files = [f for f in files if f != "-"]
+        if not files:
+            return False
+    elif name == "sed":
+        inPlace, i, exprs, pos = False, 0, [], []
+        hasI = any(a.startswith("--in-place") or re.fullmatch(r"-[nrEsuz]*i.*", a) for a in args)
+        while i < len(args):
+            a = args[i]
+            if a == "--":
+                pos += args[i + 1:]
+                break
+            if a.startswith("--in-place") or re.fullmatch(r"-[nrEsuz]*i.*", a):
+                inPlace = True
+            elif a in SED_ARG_OPTS:
+                if a in ("-f", "--file"):
+                    return _sedUnknown(args, ctx, sudo, words) if hasI else False
+                if a in ("-e", "--expression") and i + 1 < len(args):
+                    exprs.append(args[i + 1])
+                i += 1
+            elif a.startswith("--expression="):
+                exprs.append(a.split("=", 1)[1])
+            elif a.startswith("--file=") or re.fullmatch(r"-[nrEsuz]*f.*", a):
+                return _sedUnknown(args, ctx, sudo, words) if hasI else False
+            elif a.startswith("-") and a != "-":
+                pass
+            else:
+                pos.append(a)
+            i += 1
+        if not inPlace:
+            return False
+        if not exprs and pos:
+            exprs, pos = [pos[0]], pos[1:]
+        files = pos
+        risky = any(SED_RISKY_RE.search(e) for e in exprs)
+        if not files:
+            raise Ask("sed -i with no files")
+    elif name == "perl":
+        inPlace, i, pos = False, 0, []
+        while i < len(args):
+            a = args[i]
+            if a == "--":
+                pos += args[i + 1:]
+                break
+            if a.startswith("-") and len(a) > 1 and code is None:
+                flags = a[1:]
+                j = 0
+                while j < len(flags):
+                    c = flags[j]
+                    if c == "i":
+                        inPlace = True
+                        # -i takes the rest of the bundle as a backup suffix
+                        break
+                    if c in "eE":
+                        rest = flags[j + 1:]
+                        code = rest if rest else (args[i + 1] if i + 1 < len(args) else "")
+                        if not rest:
+                            i += 1
+                        break
+                    if c in "IMmdxlC0":  # flags with attached values
+                        break
+                    j += 1
+            elif code is None and not pos:
+                return False  # script file: normal script handling
+            else:
+                pos.append(a)
+            i += 1
+        if not inPlace or code is None:
+            return False
+        files = pos
+        risky = bool(PERL_RISKY_RE.search(code))
+        if not files:
+            raise Ask("perl -i with no files")
+    else:
+        return False
+    for f in files:
+        addEdit(f, ctx, sudo, f"{name} edit")
+    if risky:
+        if sudo:
+            addCmdPart(words, f"'sudo {name}' code that can run commands or write other files", ctx)
+        else:
+            ctx.allTrivial = False  # the code itself: left to settings rules
+    return True
+
+
+def _sedUnknown(args, ctx, sudo, words):
+    """sed -i -f script: the edit targets are judged, the script content can't be."""
+    if sudo:
+        addCmdPart(words, "'sudo sed' with a script file", ctx)
+    else:
+        ctx.allTrivial = False
+    return True
 
 
 def addCmdPart(words, desc, ctx):
@@ -416,6 +553,8 @@ def checkSudo(words, ctx):
         raise Ask("sudo wrapper with no command")
     words = sudoPrefix + rest
     name = os.path.basename(rest[0])
+    if name in ("sed", "perl", "tee") and checkEditCmd(name, rest[1:], ctx, True, words):
+        return
     if INTERP_RE.match(name):
         checkScriptRun(name, rest[1:], ctx, True, words)
         return
@@ -449,7 +588,9 @@ def checkSudo(words, ctx):
 
 
 def analyzeCommand(words, ctx, depth):
-    words, writesFile = stripRedirects(words)
+    words, writeTargets = stripRedirects(words)
+    for t in writeTargets:
+        addEdit(t, ctx, how="write")
     while words and ASSIGN_RE.match(words[0]):
         k, v = ASSIGN_RE.match(words[0]).groups()
         try:
@@ -464,8 +605,6 @@ def analyzeCommand(words, ctx, depth):
         if any(textMatches(p, text) for p in ctx.grantCmds) and \
                 not isDenied(Part("cmd", text, ""), ctx):
             return
-    if writesFile:
-        ctx.allTrivial = False
     name = os.path.basename(words[0])
     args = words[1:]
 
@@ -539,6 +678,8 @@ def analyzeCommand(words, ctx, depth):
         return
     if name in CONTAINER_TOOLS or name in ("docker-compose", "podman-compose"):
         checkContainer(words, ctx, ())
+        return
+    if name in ("sed", "perl", "tee") and checkEditCmd(name, args, ctx):
         return
     if INTERP_RE.match(name):
         checkScriptRun(name, args, ctx, False, words)

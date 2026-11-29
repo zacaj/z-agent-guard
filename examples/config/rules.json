@@ -109,6 +109,33 @@
       "path": "/",
       "env": "*",
       "from": "starter: recursive permission/ownership change of a base folder"
+    },
+    {
+      "decision": "allow",
+      "kind": "edit",
+      "match": "{project}/**",
+      "session": "*",
+      "path": "/",
+      "env": "*",
+      "from": "starter: edits inside the session's project"
+    },
+    {
+      "decision": "allow",
+      "kind": "edit",
+      "match": "re:.*/tmp/.+",
+      "session": "*",
+      "path": "/",
+      "env": "*",
+      "from": "starter: edits inside any tmp dir"
+    },
+    {
+      "decision": "allow",
+      "kind": "edit",
+      "match": "{home}/.claude/projects/*/memory/**",
+      "session": "*",
+      "path": "/",
+      "env": "*",
+      "from": "starter: Claude Code's own memory files"
     }
   ],
   "pending": []

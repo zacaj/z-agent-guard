@@ -1,6 +1,6 @@
 # z-agent-guard
 
-A Claude Code hook that decides Bash calls involving `sudo`, `rm`, `docker`/`podman`, `ssh`, `git` and script runs. It asks you the first time it sees one of these. After you approve, it remembers that in a rules file you can edit by hand. It also handles git authorization keywords and session grants typed into your prompts.
+A Claude Code hook that decides Bash calls involving `sudo`, `rm`, `docker`/`podman`, `ssh`, `git`, script runs and file edits (the Edit/Write tools and `sed -i`, `perl -i`, `>`, `tee`). It asks you the first time it sees one of these. After you approve, it remembers that in a rules file you can edit by hand. It also handles git authorization keywords and session grants typed into your prompts.
 
 ## Install
 
@@ -16,10 +16,10 @@ git clone ssh://git@git.zacaj.com:222/zacaj/z-agent-guard.git ~/.claude/z-agent-
 cp -r ~/.claude/z-agent-guard/app/examples/config ~/.claude/z-agent-guard/configs/"$(hostname)"
 ```
 
-The starter config holds only generic `deny` rules (see the README). The hook snippet for
+The starter config holds generic `deny` rules plus the starter edit rules (see the README). The hook snippet for
 settings.json is in `examples/settings-hooks.json`.
 
-Register it in `~/.claude/settings.json` for `PreToolUse`, `PostToolUse` and `PostToolUseFailure` (matcher `Bash`) and `UserPromptSubmit` (no matcher), each with:
+Register it in `~/.claude/settings.json` for `PreToolUse`, `PostToolUse` and `PostToolUseFailure` (matcher `Bash|Edit|Write|MultiEdit|NotebookEdit`) and `UserPromptSubmit` (no matcher), each with:
 
 ```json
 { "type": "command", "command": "python3 -I ~/.claude/z-agent-guard/app/z-agent-guard.py" }
@@ -168,6 +168,7 @@ If the hook itself crashes before a command runs, it answers `ask` with the erro
 | `inline` | `sudo python3 -c '…'`, `sudo bash -c '…'`, `sudo python3 - <<EOF` | a hash of the script text | this session and project |
 | `pkill` | `sudo pkill [-SIG] [-x] NAME`, `sudo killall NAME` | `NAME`, or `-f PATTERN` for `pkill -f`. Any signal matches. | this session and project |
 | `container` | `[sudo] docker`/`podman` `run`/`create` | `[sudo] tool run <security flags> IMAGE [command]` | this session and project |
+| `edit` | Edit/Write/MultiEdit/NotebookEdit tools, `sed -i`, `perl -i`, `> f`/`>> f`/`&> f`, `tee f` (with or without sudo) | a path glob (see [Edit rules](#edit-rules)) | this session and project; `{project}/**` inside the project, else the file's folder `/dir/*` |
 
 Syntax checks don't count as running a script: `node --check`/`-c`, `bash`/`sh -n`, `perl -c`, `ruby -c`. Neither do `python3 -m …` and `--version`/`--help`. Without sudo these go to your normal rules and the classifier; under sudo they get a `cmd` rule. Inline-code flags depend on the interpreter: `python -c`, `node -e`/`-p`, `perl -e`/`-E`, `ruby -e`, and `-c` for shells.
 
@@ -195,6 +196,46 @@ Kept flags are sorted, so the rule doesn't depend on the order you wrote them in
 ```
 sudo podman run --privileged --security-opt=label=disable -v /var/tmp/jjp_run:/jail ubuntu:24.04 bash /probe/x.sh
 ```
+
+## Edit rules
+
+One set of `edit` rules covers the edit tools and shell commands that write files, so
+`sed -i 's/a/b/' x.conf` and an Edit of `x.conf` get the same answer.
+
+- **What counts as an edit:** `file_path` of the Edit/Write/MultiEdit tools (`notebook_path`
+  for NotebookEdit); the files after the script of `sed -i[SUFFIX]`/`--in-place`; the files
+  after the `-e` code of `perl -i`; redirect targets (`>`, `>>`, `&>`, `N>`, but not
+  `/dev/*` or `>&N`); `tee` file arguments. Globs (`sed -i … *.ts`) are expanded.
+  `cp`/`mv` are not edits. Neither are `sed`/`perl` without `-i`.
+- **Path matching:** `*` stays inside one folder, `**` spans folders, and a trailing `/**`
+  also matches the folder itself. `{project}`, `{home}` and `re:` work as elsewhere. Paths
+  are judged by their real location: a symlink inside the project pointing at `/etc/hosts`
+  is judged as `/etc/hosts`. A rule written through a symlinked folder (`~/Documents/**`,
+  where `~/Documents` is a link) still matches the files it points at.
+- **sudo:** `sudo sed -i`, `sudo tee`, `sudo perl -i` need an edit rule with `"sudo": true`.
+  A redirect in `sudo cmd > f` is done by your shell, not by root, so it's a plain edit.
+- **Code that does more than edit** still goes through the usual checks: sed's `e`, `w`, `W`
+  commands and `s///e` and `s///w` flags, and perl code using `system`, `exec`, backticks, `open`,
+  `unlink`, `eval`, `s///e`, and so on. Without sudo that part is left to settings rules;
+  under sudo it needs a `cmd` rule.
+- **Unresolvable targets** (`> $LOG` with an unknown `$LOG`, a relative path with an
+  unknown cwd, a glob with no matches) are left to settings rules, as before edit rules
+  existed. Under sudo they ask. Remote edits (inside `ssh host '…'`) are left to the ssh handling.
+- **Commands that are only interesting for their writes** (e.g. `make 2>&1 | tee build.log`,
+  `echo x > notes.md`) are judged only on their edit parts. With every edit allowed and
+  every other part trivial, the call is allowed. Otherwise it's left to settings rules.
+- **Precedence:** the `match` pattern isn't compared for edit rules, so an `ask **/.env`
+  beats an `allow {project}/**` at the same session/path/env level. `deny` still wins.
+
+Starter rules (in `examples/config`, or added by `tools/importSettings.py --seed`):
+`allow {project}/**` and `allow re:.*/tmp/.+` (inside any tmp dir) and
+`allow {home}/.claude/projects/*/memory/**` (Claude Code's memory files). Note that when a
+session runs in a folder that is itself a git repo (e.g. `~`), its project is that whole folder.
+
+`tools/importSettings.py CONFIG_DIR [--seed]` copies the `Edit(…)`/`Write(…)` entries of
+`~/.claude/settings.json` and `settings.local.json` into edit rules (`deny`/`ask`/`allow`
+kept; `//abs` → `/abs`, `~/x` → `{home}/x`, `**/x` unchanged). The settings entries keep
+working too: a settings `deny`/`ask` still applies after the hook.
 
 ## Matching
 
