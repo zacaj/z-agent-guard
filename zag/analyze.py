@@ -3,7 +3,7 @@ import glob
 import os
 import re
 
-from .defaults import ASSIGN_RE, COMPOSE_READONLY, CONTAINER_DESTRUCTIVE, CONTAINER_READONLY, CONTAINER_TOOLS, EXEC_WRAPPERS, GIT_KEYWORD, GIT_READONLY, GIT_RISKY, GIT_VALUE_OPTS, GLOB_CHARS, GUARDED, HOME, INTEREST_RE, INTERP_RE, RUN_BOOL_FLAGS, RUN_DROP_VALUE, RUN_KEEP_FLAGS, RUN_KEEP_NETWORK_HOST, RUN_KEEP_VALUE, SAFE_SUDO, SAFE_SUDO_BAD_ARGS, SCRATCH_ROOTS, SHELLS, SIMPLE_WRAPPERS, SSH_FORWARD_OPTS, SSH_LOCAL_EXEC_OPTIONS, SSH_VALUE_OPTS, SUDO_ENV_FLAGS, SUDO_OK_FLAGS, TRIVIAL
+from .defaults import XARGS_VALUE_OPTS, ASSIGN_RE, COMPOSE_READONLY, CONTAINER_DESTRUCTIVE, CONTAINER_READONLY, CONTAINER_TOOLS, EXEC_WRAPPERS, GIT_KEYWORD, GIT_READONLY, GIT_RISKY, GIT_VALUE_OPTS, GLOB_CHARS, GUARDED, HOME, INTEREST_RE, INTERP_RE, RUN_BOOL_FLAGS, RUN_DROP_VALUE, RUN_KEEP_FLAGS, RUN_KEEP_NETWORK_HOST, RUN_KEEP_VALUE, SAFE_SUDO, SAFE_SUDO_BAD_ARGS, SCRATCH_ROOTS, SHELLS, SIMPLE_WRAPPERS, SSH_FORWARD_OPTS, SSH_LOCAL_EXEC_OPTIONS, SSH_VALUE_OPTS, SUDO_ENV_FLAGS, SUDO_OK_FLAGS, TRIVIAL
 from .util import sha
 from .parse import Ask, commandSubstitutions, joinWords, splitCommands, stripHeredocs, stripRedirects, stripWrappers, tokenize
 from .rules import lookup, ruleMatches, textMatches
@@ -614,12 +614,23 @@ def analyzeCommand(words, ctx, depth):
             analyzeCommand(inner, ctx, depth)
         return
 
+    if name == "xargs":
+        j = 0
+        while j < len(args) and args[j].startswith("-"):
+            j += 2 if args[j] in XARGS_VALUE_OPTS else 1
+        inner = args[j:] or ["echo"]
+        innerName = os.path.basename(inner[0])
+        if innerName in GUARDED or innerName in SHELLS or innerName in ("eval", "xargs"):
+            raise Ask(f"xargs feeding unknown args to {innerName}")
+        analyzeCommand(inner, ctx, depth)
+        return
+
     if name in EXEC_WRAPPERS:
         j = 0
         while j < len(args) and (args[j].startswith("-") or ASSIGN_RE.match(args[j])
                                  or (name == "timeout" and re.fullmatch(r"[\d.]+[smhd]?", args[j]))):
             j += 1
-        if name in ("xargs", "watch", "flock") and any(INTEREST_RE.search(a) for a in args):
+        if name in ("watch", "flock") and any(INTEREST_RE.search(a) for a in args):
             raise Ask(f"{name} running a guarded command")
         if args[j:]:
             analyzeCommand(args[j:], ctx, depth)

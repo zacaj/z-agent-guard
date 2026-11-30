@@ -45,6 +45,8 @@ SUDO_ENV_FLAGS = {"-E", "--preserve-env", "-H", "--set-home"}
 # harmless enough to approve alongside guarded parts
 TRIVIAL = {"cd", "echo", "printf", "true", "false", ":", "sleep", "ls", "cat", "pwd", "test",
            "[", "set", "wc", "head", "tail", "grep", "sort", "uniq", "date"}
+XARGS_VALUE_OPTS = {"-a", "-d", "-E", "-I", "-L", "-n", "-P", "-s", "--arg-file", "--delimiter",
+                    "--max-args", "--max-procs", "--max-chars", "--max-lines", "--process-slot-var"}
 EXEC_WRAPPERS = {"nohup", "nice", "ionice", "time", "command", "exec", "stdbuf", "unbuffer",
                  "env", "timeout", "xargs", "watch", "flock", "setsid"}
 SHELLS = {"bash", "sh", "zsh", "dash", "fish"}

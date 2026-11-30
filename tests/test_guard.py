@@ -206,6 +206,22 @@ SEED = [{"decision": "allow", "kind": "edit", "match": "{project}/**", "session"
         {"decision": "allow", "kind": "edit", "match": "re:.*/tmp/.+", "session": "*", "path": "/"}]
 
 
+class TestXargs(GuardTest):
+    def setUp(self):
+        super().setUp()
+        self.writeRules([])
+
+    def test_inner_judged(self):
+        self.assertNotEqual(self.decide("xargs -0 -a list.txt echo hi"), "ask")
+        self.assertNotEqual(self.decide("find . | xargs grep foo"), "ask")
+        self.assertEqual(self.decide("xargs -0 -a args ./bin/server --port 1"),
+                         self.decide("./bin/server --port 1 x"))
+
+    def test_guarded_inner_asks(self):
+        for c in ("xargs rm", "xargs -n 1 sudo ls", "xargs -I{} sh -c 'echo {}'", "xargs -a f git push"):
+            self.assertEqual(self.decide(c), "ask", c)
+
+
 class TestEdit(GuardTest):
     def setUp(self):
         super().setUp()
