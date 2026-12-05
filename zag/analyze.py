@@ -3,7 +3,7 @@ import glob
 import os
 import re
 
-from .defaults import XARGS_VALUE_OPTS, ASSIGN_RE, COMPOSE_READONLY, CONTAINER_DESTRUCTIVE, CONTAINER_READONLY, CONTAINER_TOOLS, EXEC_WRAPPERS, GIT_KEYWORD, GIT_READONLY, GIT_RISKY, GIT_VALUE_OPTS, GLOB_CHARS, GUARDED, HOME, INTEREST_RE, INTERP_RE, RUN_BOOL_FLAGS, RUN_DROP_VALUE, RUN_KEEP_FLAGS, RUN_KEEP_NETWORK_HOST, RUN_KEEP_VALUE, SAFE_SUDO, SAFE_SUDO_BAD_ARGS, SCRATCH_ROOTS, SHELLS, SIMPLE_WRAPPERS, SSH_FORWARD_OPTS, SSH_LOCAL_EXEC_OPTIONS, SSH_VALUE_OPTS, SUDO_ENV_FLAGS, SUDO_OK_FLAGS, TRIVIAL
+from .defaults import XARGS_VALUE_OPTS, ASSIGN_RE, COMPOSE_READONLY, CONTAINER_DESTRUCTIVE, CONTAINER_READONLY, CONTAINER_TOOLS, EXEC_WRAPPERS, GIT_BRANCH_LIST_FLAGS, GIT_FILTER_OPTS, GIT_KEYWORD, GIT_READONLY, GIT_TAG_LIST_FLAGS, GIT_RISKY, GIT_VALUE_OPTS, GLOB_CHARS, GUARDED, HOME, INTEREST_RE, INTERP_RE, RUN_BOOL_FLAGS, RUN_DROP_VALUE, RUN_KEEP_FLAGS, RUN_KEEP_NETWORK_HOST, RUN_KEEP_VALUE, SAFE_SUDO, SAFE_SUDO_BAD_ARGS, SCRATCH_ROOTS, SHELLS, SIMPLE_WRAPPERS, SSH_FORWARD_OPTS, SSH_LOCAL_EXEC_OPTIONS, SSH_VALUE_OPTS, SUDO_ENV_FLAGS, SUDO_OK_FLAGS, TRIVIAL
 from .util import sha
 from .parse import Ask, commandSubstitutions, joinWords, splitCommands, stripHeredocs, stripRedirects, stripWrappers, tokenize
 from .rules import lookup, ruleMatches, textMatches
@@ -703,6 +703,31 @@ def analyzeCommand(words, ctx, depth):
 
     if name not in TRIVIAL:
         ctx.allTrivial = False
+def isGitListing(sub, rest):
+    """True for the read-only forms of subcommands that can also change things."""
+    if sub in ("branch", "tag"):
+        flags = GIT_BRANCH_LIST_FLAGS if sub == "branch" else GIT_TAG_LIST_FLAGS
+        isListMode = any(a in ("-l", "--list") or a in GIT_FILTER_OPTS for a in rest)
+        takesRef = False
+        for a in rest:
+            if a.startswith("-"):
+                takesRef = a in GIT_FILTER_OPTS
+                if not (takesRef or a.split("=")[0] in GIT_FILTER_OPTS or flags.match(a)):
+                    return False
+            elif takesRef:
+                takesRef = False
+            elif not isListMode:
+                return False  # a bare name creates a branch/tag
+        return True
+    if sub == "remote":
+        return all(a in ("-v", "--verbose") for a in rest) or rest[:1] in (["show"], ["get-url"])
+    if sub == "stash":
+        return rest[:1] in (["list"], ["show"])
+    if sub == "worktree":
+        return rest[:1] == ["list"]
+    return False
+
+
 def checkGit(args, ctx):
     """git subcommands in GIT_KEYWORD need their keyword (e.g. "Commit") in the user's last
     message; read-only ones are fine; anything else is left to settings rules."""
@@ -710,7 +735,7 @@ def checkGit(args, ctx):
     while i < len(args) and args[i].startswith("-"):
         i += 2 if args[i] in GIT_VALUE_OPTS else 1
     sub, rest = (args[i], args[i + 1:]) if i < len(args) else (None, [])
-    if not ctx.remote and sub in GIT_READONLY:
+    if not ctx.remote and (sub in GIT_READONLY or isGitListing(sub, rest)):
         return
     if ctx.remote or sub not in GIT_KEYWORD:
         ctx.allTrivial = False

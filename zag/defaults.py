@@ -122,6 +122,11 @@ GIT_KEYWORD = {"add": "commit", "commit": "commit", "push": "push", "branch": "b
 # read-only; allowed alongside any authorized part
 GIT_READONLY = {"status", "log", "diff", "show", "blame", "rev-parse", "shortlog", "ls-files",
                 "merge-base", "describe", "rev-list", "ls-remote", "cat-file", "whatchanged"}
+# listing forms of subcommands that can also write: every arg must be one of these
+GIT_BRANCH_LIST_FLAGS = re.compile(r"^(--show-current|-a|--all|-r|--remotes|-v|-vv|-av|-avv|-rv|--verbose|"
+                                   r"-l|--list|--no-color|--column|--no-column|--(sort|format|color|abbrev)=.*)$")
+GIT_TAG_LIST_FLAGS = re.compile(r"^(-l|--list|-n\d*|--column|--no-column|--(sort|format|color)=.*)$")
+GIT_FILTER_OPTS = {"--contains", "--no-contains", "--merged", "--no-merged", "--points-at"}  # take a ref
 # risky args per subcommand: always ask, even when authorized
 GIT_RISKY = {
     "push": re.compile(r"^(-f|--force.*|--delete|-d|--mirror|--prune|--all|--tags|\+.*|:.*|.*:\+?)$"),

@@ -206,6 +206,23 @@ SEED = [{"decision": "allow", "kind": "edit", "match": "{project}/**", "session"
         {"decision": "allow", "kind": "edit", "match": "re:.*/tmp/.+", "session": "*", "path": "/"}]
 
 
+class TestGitListing(GuardTest):
+    def setUp(self):
+        super().setUp()
+        self.writeRules([])
+
+    def test_read_only_forms(self):
+        for c in ("git branch", "git branch --show-current", "git branch -a", "git branch -avv",
+                  "git branch --list 'feat/*'", "git branch --contains HEAD", "git tag -l 'v*'",
+                  "git remote -v", "git remote get-url origin", "git stash list", "git worktree list"):
+            self.assertNotEqual(self.decide(c), "ask", c)
+
+    def test_writing_forms_ask(self):
+        for c in ("git branch foo", "git branch -a foo", "git branch -D foo", "git branch -m a b",
+                  "git tag v1", "git tag -d v1", "git remote add x y", "git stash", "git stash drop"):
+            self.assertEqual(self.decide(c), "ask", c)
+
+
 class TestXargs(GuardTest):
     def setUp(self):
         super().setUp()

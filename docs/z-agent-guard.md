@@ -369,7 +369,9 @@ keyword, **capitalized and not at the start of a sentence** (start of message, o
 
 Read-only subcommands (`status`, `log`, `diff`, `show`, `blame`, `rev-parse`, `ls-files`,
 `merge-base`, `describe`, …) never need a keyword and don't block approving a compound
-command. Other git subcommands are left to settings. One message can carry several
+command. The same goes for the listing forms of `branch` (`--show-current`, `-a`, `-v`,
+`--list`, `--contains`…), `tag -l`, `remote` (`-v`, `show`, `get-url`), `stash list`/`show`
+and `worktree list`. Other git subcommands are left to settings. One message can carry several
 keywords ("okay, Stash it and Rebase, then Push"); they last until your next message.
 
 Only your own typed text counts: tool results, hook/system text and `<pasted_content>`
