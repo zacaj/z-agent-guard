@@ -206,6 +206,22 @@ SEED = [{"decision": "allow", "kind": "edit", "match": "{project}/**", "session"
         {"decision": "allow", "kind": "edit", "match": "re:.*/tmp/.+", "session": "*", "path": "/"}]
 
 
+class TestComments(GuardTest):
+    def setUp(self):
+        super().setUp()
+        self.writeRules([])
+
+    def test_apostrophe_in_comment(self):
+        cmd = "# it's a comment\ngrep -n foo bar.py | head -3\n# don't \"quote\nrm -rf /etc"
+        self.assertEqual(self.decide(cmd), "ask")  # the rm after the comments is still judged
+        self.assertNotEqual(self.decide("# it's fine\ngrep -n x y.py | head"), "ask")
+
+    def test_hash_not_a_comment(self):
+        self.assertEqual(self.decide("echo a#b; rm -rf /etc"), "ask")
+        self.assertEqual(self.decide("echo 'x # y'; rm -rf /etc"), "ask")
+        self.assertEqual(self.decide("rm -rf /etc # trailing comment"), "ask")
+
+
 class TestGitListing(GuardTest):
     def setUp(self):
         super().setUp()

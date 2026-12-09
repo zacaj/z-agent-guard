@@ -62,7 +62,8 @@ def stripHeredocs(cmd):
 
 
 def newlinesToSemicolons(cmd):
-    """Unquoted newlines separate commands; shlex would treat them as spaces."""
+    """Unquoted newlines separate commands; shlex would treat them as spaces. Unquoted
+    # comments are dropped (an apostrophe in one would otherwise open a quote)."""
     out, quote, i = [], None, 0
     while i < len(cmd):
         c = cmd[i]
@@ -79,6 +80,10 @@ def newlinesToSemicolons(cmd):
             continue
         elif c in "'\"":
             quote = c
+        elif c == "#" and (i == 0 or cmd[i - 1] in " \t\n;&|("):
+            while i < len(cmd) and cmd[i] != "\n":  # a comment: its quotes/apostrophes don't count
+                i += 1
+            continue
         elif c == "\n":
             c = ";"
         out.append(c)
