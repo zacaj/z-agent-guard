@@ -232,6 +232,62 @@ def stripWrappers(words):
     return words
 
 
+def substitutionBodies(live, cmd):
+    """Bodies of the outermost $(...) and `...` in cmd, found in live (cmd with inert $ and
+    backticks masked, same length). The closing paren is matched with quoting in mind, so
+    `$(grep -o 'a)' f)` is one body. Returns (bodies, ok); ok is False if a substitution
+    is left open (unbalanced), in which case it isn't in bodies."""
+    bodies, ok, i, n = [], True, 0, len(live)
+
+    def closing(j):
+        stack = ["p"]
+        while j < n:
+            c = live[j]
+            if c == "\\":
+                j += 2
+                continue
+            if c == "'" and stack[-1] == "p":
+                j = live.find("'", j + 1)
+                if j < 0:
+                    return None
+            elif c == '"':
+                if stack[-1] == "d":
+                    stack.pop()
+                else:
+                    stack.append("d")
+            elif live.startswith("$(", j):
+                stack.append("p")
+                j += 1
+            elif stack[-1] == "p" and c == "(":
+                stack.append("p")
+            elif stack[-1] == "p" and c == ")":
+                stack.pop()
+                if not stack:
+                    return j
+            j += 1
+        return None
+
+    while i < n:
+        if live.startswith("$(", i):
+            j = closing(i + 2)
+            if j is None:
+                ok = False
+                i += 2
+            else:
+                bodies.append(cmd[i + 2:j])
+                i = j + 1
+        elif live[i] == "`":
+            j = live.find("`", i + 1)
+            if j < 0:
+                ok = False
+                break
+            bodies.append(cmd[i + 1:j])
+            i = j + 1
+        else:
+            i += 1
+    return bodies, ok
+
+
 def commandSubstitutions(args):
     """Bodies of $(...) in args, or None if there are backticks or unbalanced parens."""
     out = []

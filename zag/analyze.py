@@ -6,7 +6,7 @@ import re
 from .defaults import XARGS_VALUE_OPTS, ASSIGN_RE, COMPOSE_READONLY, CONTAINER_DESTRUCTIVE, CONTAINER_READONLY, CONTAINER_TOOLS, EXEC_WRAPPERS, GIT_BRANCH_LIST_FLAGS, GIT_FILTER_OPTS, GIT_KEYWORD, GIT_READONLY, GIT_TAG_LIST_FLAGS, GIT_RISKY, GIT_VALUE_OPTS, GLOB_CHARS, GUARDED, HOME, INTEREST_RE, INTERP_RE, RUN_BOOL_FLAGS, RUN_DROP_VALUE, RUN_KEEP_FLAGS, RUN_KEEP_NETWORK_HOST, RUN_KEEP_VALUE, SAFE_SUDO, SAFE_SUDO_BAD_ARGS, SCRATCH_ROOTS, SHELLS, SIMPLE_WRAPPERS, SSH_FORWARD_OPTS, SSH_LOCAL_EXEC_OPTIONS, SSH_VALUE_OPTS, SUDO_ENV_FLAGS, SUDO_OK_FLAGS, TRIVIAL
 from .ledger import resolve
 from .util import sha
-from .parse import Ask, commandSubstitutions, joinWords, maskInertSubstitutions, splitCommands, stripHeredocs, stripRedirects, stripWrappers, tokenize
+from .parse import Ask, commandSubstitutions, joinWords, maskInertSubstitutions, splitCommands, substitutionBodies, stripHeredocs, stripRedirects, stripWrappers, tokenize
 from .rules import lookup, ruleMatches, textMatches
 
 
@@ -842,10 +842,9 @@ def analyzeScript(cmd, ctx, depth=0):
                 and not re.search(r"\bssh\b", line):
             raise Ask("heredoc shell script containing sudo/rm")
     live = cmd if FEEDS_SHELL_RE.search(cmd) else maskInertSubstitutions(cmd)
-    subs = [cmd[slice(*m.span(1 if m[1] is not None else 2))]
-            for m in re.finditer(r"\$\(([^()]*)\)|`([^`]*)`", live)]
-    if len(subs) < live.count("$(") + live.count("`") // 2:
-        ctx.allTrivial = False  # nested/unparsed substitution: leave to settings rules
+    subs, balanced = substitutionBodies(live, cmd)
+    if not balanced:
+        ctx.allTrivial = False  # unbalanced substitution: leave to settings rules
     for sub in subs:
         # judged like any other command: a trivial one ($(ls x | head -1)) keeps allTrivial
         if depth > 3:

@@ -208,6 +208,21 @@ SEED = [{"decision": "allow", "kind": "edit", "match": "{project}/**", "session"
         {"decision": "allow", "kind": "edit", "match": "re:.*/tmp/.+", "session": "*", "path": "/"}]
 
 
+class TestSubstitutionQuoting(GuardTest):
+    def setUp(self):
+        super().setUp()
+        self.writeRules([])
+
+    def test_paren_inside_quotes(self):
+        cmd = """for d in $(grep -o 'logs: [^)]*' /x/out | cut -d' ' -f2); do echo "== $d"; ls $d; done"""
+        self.assertNotEqual(self.decide(cmd), "ask")
+        self.assertEqual(self.decide("echo $(echo 'a)b' | rm -rf /etc)"), "ask")  # still judged
+        self.assertEqual(self.decide('echo "$(echo ")" ; rm -rf /etc)"'), "ask")
+
+    def test_nested(self):
+        self.assertEqual(self.decide("echo $(echo $(rm -rf /etc))"), "ask")
+
+
 class TestComments(GuardTest):
     def setUp(self):
         super().setUp()
