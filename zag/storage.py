@@ -76,13 +76,36 @@ def validateRules(data):
     return data
 
 
+def claudeFieldProblem(r):
+    kind = r["kind"]
+    if "claude" not in r:
+        if kind in ("rm", "chmod"):
+            return f'kind "{kind}" needs "claude"'
+        extra = [k for k in ("within", "anyContent") if k in r]
+        return f'"{extra[0]}" needs "claude"' if extra else None
+    if kind not in ("script", "edit", "rm", "chmod"):
+        return '"claude" only applies to kinds script, edit, rm, chmod'
+    if r["claude"] not in ("created", "edited") or (kind == "rm" and r["claude"] != "created"):
+        return '"claude" must be "created" or "edited" (rm: only "created")'
+    if "within" in r and not re.fullmatch(r"\d+[smhd]", str(r["within"])):
+        return '"within" must be like "30m", "2h" or "1d"'
+    if "anyContent" in r and kind != "rm":
+        return '"anyContent" only applies to kind rm'
+    return None
+
+
 def validateRuleList(rules, label):
     for i, r in enumerate(rules):
         if not isinstance(r, dict) or not isinstance(r.get("kind"), str) \
                 or not isinstance(r.get("match"), str):
             raise RulesFileError(f'{label}[{i}] needs string "kind" and "match"')
-        if r.get("decision") not in ("allow", "ask", "deny"):
-            raise RulesFileError(f'{label}[{i}] "decision" must be "allow", "ask" or "deny"')
+        if r.get("decision") not in ("allow", "ask", "deny") \
+                and not (r.get("decision") == "defer" and "claude" in r):
+            raise RulesFileError(f'{label}[{i}] "decision" must be "allow", "ask" or "deny" '
+                                 '("defer" needs "claude")')
+        problem = claudeFieldProblem(r)
+        if problem:
+            raise RulesFileError(f"{label}[{i}] {problem}")
         if r.get("match", "").startswith("re:"):
             try:
                 re.compile(r["match"][3:])
@@ -321,7 +344,7 @@ def isCustomized(r):
     """Hand-widened rules are worth keeping even when idle."""
     m = r.get("match", "")
     return "*" in m or m.startswith("re:") or "{" in m or r.get("session") == "*" \
-        or r.get("sha") == "*" or r.get("env") == "*" or r.get("path") == "/"
+        or "claude" in r or r.get("sha") == "*" or r.get("env") == "*" or r.get("path") == "/"
 
 
 def idleDays(r):
@@ -351,6 +374,8 @@ def pathCovers(outer, inner):
 
 def covers(o, r):
     """o matches everything r matches, with equal or wider scope."""
+    if "claude" in o or "claude" in r:
+        return False  # conditional on the file's history: never compared
     if o.get("kind") != r.get("kind") or o.get("decision") != r.get("decision"):
         return False
     if "{" in o.get("match", "") or "{" in r.get("match", ""):

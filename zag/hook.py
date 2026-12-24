@@ -22,6 +22,7 @@ import os
 import re
 import sys
 
+from . import ledger
 from .defaults import EDIT_INTEREST_RE, EDIT_TOOLS, INTEREST_RE
 from .util import nowText, projectOf, short
 from .parse import Ask
@@ -55,7 +56,9 @@ def decide(cmd, cwd, session="", data=None, gitAuth=()):
     REVIVED.clear()
     data = data if data is not None else loadRules()
     grant = data.get("grants", {}).get(session, {})
-    if not INTEREST_RE.search(cmd) and not EDIT_INTEREST_RE.search(cmd) and not grant.get("cmds"):
+    # chmod is only of interest when a chmod rule could cover it
+    chmod = "chmod" in cmd and any(r.get("kind") == "chmod" for r in data["rules"])
+    if not (INTEREST_RE.search(cmd) or EDIT_INTEREST_RE.search(cmd) or grant.get("cmds") or chmod):
         return None, "nothing guarded", []
     project = projectOf(cwd)
     ctx = Ctx(cwd)
@@ -63,6 +66,7 @@ def decide(cmd, cwd, session="", data=None, gitAuth=()):
     ctx.grantCmds = grant.get("cmds", [])
     ctx.rules = data["rules"]
     ctx.session, ctx.project = session, project
+    ctx.external = ledger.bringsOutsideContent(cmd)
     try:
         analyzeScript(cmd, ctx)
     except Ask as e:
@@ -82,10 +86,11 @@ def decide(cmd, cwd, session="", data=None, gitAuth=()):
     if not INTEREST_RE.search(cmd) and not grant.get("cmds"):
         # only of interest for its file writes: judge just those, the rest is left to
         # settings rules as before
-        if not any(p.kind == "edit" for p in ctx.parts):
+        kinds = ("edit", "chmod")
+        if not any(p.kind in kinds for p in ctx.parts):
             return None, "nothing guarded", []
-        if any(p.kind != "edit" for p in ctx.parts):
-            ctx.parts = [p for p in ctx.parts if p.kind == "edit"]
+        if any(p.kind not in kinds for p in ctx.parts):
+            ctx.parts = [p for p in ctx.parts if p.kind in kinds]
             ctx.allTrivial = False
     return judgeParts(ctx, data, cmd)
 
@@ -109,6 +114,12 @@ def decideEdit(tool, path, cwd, session="", data=None):
 def judgeParts(ctx, data, cmd):
     session, project = ctx.session, ctx.project
     asks, proposals, seen = [], [], set()
+    if not ctx.external and any("claude" in r for r in data["rules"]):
+        # a file this same call writes won't be what we'd be vouching for
+        written = {p.path for p in ctx.parts if p.kind == "edit"}
+        for part in ctx.parts:
+            if part.action and not part.env and (part.action == "edit" or part.path not in written):
+                part.prov = ledger.provenance(part.path, session)
     for part in ctx.parts:
         if (part.kind, part.match, part.sha, part.env) in seen:
             continue
@@ -122,6 +133,9 @@ def judgeParts(ctx, data, cmd):
             return "deny", f"agent guard: blocked by a deny rule: '{short(part.match, 120)}'" + \
                 (f" on {part.env}" if part.env else ""), []
         if d == "allow":
+            continue
+        if d == "defer" or (d is None and part.optional):
+            ctx.allTrivial = False  # no verdict from us: settings rules and classifier
             continue
         if d == "ask":
             asks.append(part.desc + " [rule says ask]")
@@ -192,6 +206,9 @@ def handlePre(data):
                 else:
                     recordPending(rules, entry)
                     saveRules(rules)
+    if decision != "deny" and tid:
+        trackFiles(lambda: ledger.before(tid, session, data.get("cwd"), **(
+            {"cmd": cmd} if tool == "Bash" else {"path": path})))
     if decision:
         print(json.dumps({"hookSpecificOutput": {
             "hookEventName": "PreToolUse",
@@ -200,11 +217,22 @@ def handlePre(data):
         }}))
 
 
+def trackFiles(fn):
+    """Ledger bookkeeping never changes a decision: on failure files just stay unknown."""
+    try:
+        with Lock():
+            fn()
+    except Exception as e:
+        print(f"agent guard: file ledger: {type(e).__name__}: {e}", file=sys.stderr)
+
+
 def handlePost(data):
     """The call ran, so if we asked about it the user approved: keep its rules."""
     tid = data.get("tool_use_id")
     if not tid:
         return
+    trackFiles(lambda: ledger.after(tid))
+    scripts = []
     with Lock():
         rules, err = openRules()
         if err:
@@ -216,8 +244,12 @@ def handlePost(data):
                 rec["approved"] = rec["approved"][-200:]
                 saveRecovery(rec)
             return
+        entry = next((p for p in rules["pending"] if p.get("toolUseId") == tid), None)
         if learnApproval(rules, tid):
             saveRules(rules)
+            scripts = [r["match"] for r in entry["rules"] if r.get("kind") == "script"]
+    for path in scripts:
+        trackFiles(lambda: ledger.approve(path, data.get("session_id", "")))
 
 
 def main():

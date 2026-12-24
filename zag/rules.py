@@ -213,7 +213,42 @@ def scopeMatches(rule, session, project, partEnv=None):
     return p == "/" or project == p or project.startswith(p + "/")
 
 
+# a script with any of these isn't run on the strength of who wrote it
+RISKY_SCRIPT_RE = re.compile(
+    rb"(?<![\w.-])(sudo|doas|pkexec|mkfs|shred)(?![\w-])|\bgit\b[^\n]*\b(push|reset|clean)\b|"
+    rb"\brmtree\b|\brmSync\b|(?<![\w.-])(rm|rmdir)[ \t]+(-[\w-]+[ \t]+)*(?![\"']?(/var)?/tmp/|-)")
+
+
+def durationSeconds(text):
+    return int(text[:-1]) * {"s": 1, "m": 60, "h": 3600, "d": 86400}[text[-1]]
+
+
+def claudeRuleMatches(rule, part, project):
+    """A rule with a "claude" condition: judged on the file and its ledger record."""
+    prov = part.prov
+    if rule.get("kind") != part.action or not prov or (part.sudo and not rule.get("sudo")):
+        return False
+    match = expandPlaceholders(rule.get("match", ""), project)
+    if not (pathMatches(match, part.path) or pathMatches(realPrefix(match), part.path)):
+        return False
+    if rule["claude"] == "created" and prov["origin"] != "created":
+        return False
+    if "within" in rule and prov["age"] > durationSeconds(rule["within"]):
+        return False
+    if not prov["intact"] and not (rule.get("anyContent") and prov["sameFile"]):
+        return False
+    if part.action == "script" and not part.sudo and rule.get("decision") in ("allow", "defer"):
+        try:
+            with open(part.path, "rb") as f:
+                return not RISKY_SCRIPT_RE.search(f.read(16 * 1024 * 1024))
+        except OSError:
+            return False
+    return True
+
+
 def ruleMatches(rule, part, session, project):
+    if "claude" in rule:
+        return scopeMatches(rule, session, project, part.env) and claudeRuleMatches(rule, part, project)
     if rule.get("kind") != part.kind or not scopeMatches(rule, session, project, part.env):
         return False
     # sudo parts need an explicit "sudo": true; a sudo rule also covers the non-sudo form
@@ -253,18 +288,19 @@ def specificity(rule):
 
 def lookup(rules, part, session, project):
     """'deny' if any matching deny rule (regardless of specificity); otherwise the
-    decision of the most specific matching rule ('allow'/'ask'), else None.
-    Equally specific allow + ask -> 'ask'."""
+    decision of the most specific matching rule ('allow'/'ask'/'defer'), else None.
+    Equally specific: 'ask' beats 'defer' beats 'allow'."""
     for r in rules:
         if r.get("decision") == "deny" and ruleMatches(r, part, session, project):
             USED_RULES.append(r)
             return "deny"
     best, bestRule, bestKey = None, None, None
+    strength = {"allow": 0, "defer": 1, "ask": 2}
     for r in rules:
-        if r.get("decision") not in ("allow", "ask") or not ruleMatches(r, part, session, project):
+        if r.get("decision") not in ("allow", "ask", "defer") or not ruleMatches(r, part, session, project):
             continue
         k = specificity(r)
-        if bestKey is None or k > bestKey or (k == bestKey and r.get("decision") == "ask"):
+        if bestKey is None or k > bestKey or (k == bestKey and strength[r["decision"]] > strength[best]):
             best, bestRule, bestKey = r.get("decision"), r, k
     if bestRule is not None:
         USED_RULES.append(bestRule)

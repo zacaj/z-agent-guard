@@ -48,6 +48,7 @@ The guard uses one config dir, in this order:
 | `rules.json` | saved rules, pending asks and session grants (edit freely) |
 | `rules.d/<folder>.json` | rules of folders with many rules (see "Where rules are stored") |
 | `rules.archive.json` | stale rules, still consulted |
+| `ledger.json` | files Claude made (see "Files Claude made"); safe to delete, don't version |
 | `rules.json.lock` | lock file used while writing; ignore it |
 | `rules.recovery.json` | only exists while the rules file is broken (see below) |
 | `.maintenance` | stamp for the hourly maintenance pass |
@@ -78,6 +79,11 @@ The command is split into parts at `;`, `&&`, `||`, `|`, `&` and newlines. Each 
 | **ok** | `echo`, `cd`, `ls`, `cat`, `grep`, `head`, `sleep`…; read-only `sudo` (`ls`, `cat`, `grep`, `tail`, `dmesg`, `journalctl`, `strings`, `objdump`, `pgrep`, `dmidecode`…); `rm`/`sudo rm` of paths strictly inside any directory named `tmp` (`/tmp/x`, `/var/tmp/x`, `/var/tmp/chroot/tmp/x`, `~/src/p/tmp/x`; symlinks resolved, `link/` judged by its target; `rm /var/tmp/*` itself is not inside); `docker`/`podman` `ps`, `logs`, `inspect`, `images`, `compose ps`/`logs`… | fine |
 | **guarded** | other `sudo`; `rm` outside a tmp dir; running a script file; `docker`/`podman` `run`, `rm`, `rmi`, `prune`, `push`… | needs a rule |
 | **deferred** | anything else | left to your settings rules and the auto-mode classifier |
+
+`$(…)` and backticks are judged as commands of their own, unless the shell wouldn't run them
+(escaped, single-quoted or in a comment). Quoting is ignored when the command feeds a shell
+the hook doesn't unwrap (`| sh`, `sh <<<`, `find -exec sh`, `trap`). `flock FILE cmd` and
+`flock FILE -c '…'` are judged by the command they run.
 
 The hook's answer for the whole call:
 - **ask** if any guarded part has no matching `allow` rule, or matches an `ask` rule. The proposed rules are added to `pending`.
@@ -196,6 +202,49 @@ Kept flags are sorted, so the rule doesn't depend on the order you wrote them in
 ```
 sudo podman run --privileged --security-opt=label=disable -v /var/tmp/jjp_run:/jail ubuntu:24.04 bash /probe/x.sh
 ```
+
+## Files Claude made
+
+A rule can depend on who made the file it's about:
+
+```json
+{ "decision": "allow", "kind": "rm",     "match": "{project}/**",     "claude": "created", "within": "2h", "session": "*", "path": "/" }
+{ "decision": "defer", "kind": "script", "match": "{home}/tmp/**",    "claude": "created", "session": "*", "path": "/" }
+{ "decision": "allow", "kind": "chmod",  "match": "{project}/**",     "claude": "edited",  "session": "*", "path": "/" }
+{ "decision": "allow", "kind": "edit",   "match": "{home}/.cache/**", "claude": "created", "session": "*", "path": "/" }
+{ "decision": "allow", "kind": "rm",     "match": "{home}/.cache/**", "claude": "created", "anyContent": true, "session": "*", "path": "/" }
+```
+
+No such rule is added for you. Older versions of the guard reject `"decision": "defer"` as a broken rules file, so deploy before adding one.
+
+| Field | Meaning |
+|---|---|
+| `kind` | what's being done: `script` (running it), `rm`, `chmod`, `edit`. `rm` and `chmod` exist only with `claude`. |
+| `match` | path glob, as in edit rules |
+| `claude` | `"created"`: Claude made the file. `"edited"`: that, or you approved running it and only Claude has changed it since. `rm` takes only `"created"`. |
+| `within` | optional: at most this long after it was made or approved (`90s`, `30m`, `2h`, `1d`) |
+| `anyContent` | `rm` only: also when the content changed since (logs written by background jobs), as long as it's the same file |
+| `decision` | `allow`, `ask`, `deny`, or `defer` (no verdict: settings rules and the classifier decide) |
+| `sudo` | as for other rules: needed to cover the sudo form |
+
+`chmod` rules cover `+x`, `+r`, `u+rwx` and modes like `755`/`600`. A `chmod` no rule covers is left to settings rules as before.
+
+**How files are tracked** (`ledger.json` in the config dir): before each call the guard notes which
+named paths don't exist and which tracked files are unchanged. Afterwards, a noted path that is now a
+regular file **created during the call** is Claude's (a moved or linked file is older), and a tracked
+file the call changed stays Claude's. A change made between calls ends that until Claude makes the file again.
+
+**Never applies:** in another session; to directories, symlinks, `rm` globs or ssh hosts; in a
+command using `curl`, `wget`, `cp`, `mv`, `tar`, writing `git`, etc. (content from elsewhere); to a
+file the same command also writes by redirect, `sed -i` or `tee`; and, for non-sudo scripts, to one
+containing `sudo`, `git push`/`reset`/`clean`, `rmtree`, `rmSync` or `rm` of a non-tmp path.
+
+**Limits:**
+- A file you create or save at a path a call names, while that call is running or waiting for approval, counts as Claude's.
+- A file created at a path the command never names isn't tracked.
+- A script that rewrites and then removes or runs a file inside one command is judged on the file as it was before.
+- The script content check is a text match, not proof the script is harmless.
+- Creation times need `stat` and a filesystem that records them; otherwise nothing is tracked.
 
 ## Edit rules
 

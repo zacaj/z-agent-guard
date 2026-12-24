@@ -6,6 +6,7 @@ read or written.
 import contextlib
 import io
 import json
+import shutil
 import os
 import subprocess
 import sys
@@ -18,7 +19,7 @@ _tmpConfig = tempfile.mkdtemp(prefix="zag-test-config-")
 os.environ["ZAG_CONFIG"] = _tmpConfig
 sys.path.insert(0, ROOT)
 
-from zag import grants, hook, rules, storage  # noqa: E402
+from zag import grants, hook, ledger, rules, storage  # noqa: E402
 
 ENTRY = os.path.join(ROOT, "z-agent-guard.py")
 
@@ -31,6 +32,7 @@ class GuardTest(unittest.TestCase):
         storage.ARCHIVE_PATH = os.path.join(self.dir, "rules.archive.json")
         storage.MAINT_STAMP = os.path.join(self.dir, ".maintenance")
         storage.RECOVERY_PATH = os.path.join(self.dir, "rules.recovery.json")
+        ledger.LEDGER_PATH = os.path.join(self.dir, "ledger.json")
         storage.DESKTOP_SESSIONS_DIR = os.path.join(self.dir, "desktop")
         with open(storage.MAINT_STAMP, "w"):
             pass  # no maintenance unless a test asks for it
@@ -253,6 +255,182 @@ class TestXargs(GuardTest):
     def test_guarded_inner_asks(self):
         for c in ("xargs rm", "xargs -n 1 sudo ls", "xargs -I{} sh -c 'echo {}'", "xargs -a f git push"):
             self.assertEqual(self.decide(c), "ask", c)
+
+
+class TestFlock(GuardTest):
+    def setUp(self):
+        super().setUp()
+        self.writeRules([])
+
+    def test_harmless_inner(self):
+        for c in ('flock /x/lock -c "echo ok" && rm /tmp/x/lock', "flock -n /x/lock ls",
+                  "flock -w 5 -E 3 /x/lock -c 'ls /etc'", "ssh h 'flock /m/l -c \"echo ok\" && ls'",
+                  "flock 9"):
+            self.assertNotEqual(self.decide(c), "ask", c)
+
+    def test_guarded_inner_asks(self):
+        for c in ("flock /x/lock rm /etc/foo", "flock -nw 5 /x/lock sudo reboot",
+                  "flock /x/lock -c 'rm /etc/foo'", "flock --timeout 5 -- /x/lock git push",
+                  "ssh h 'flock /m/l -c \"sudo reboot\"'"):
+            self.assertEqual(self.decide(c), "ask", c)
+
+
+class TestSubstitutionQuoting(GuardTest):
+    def setUp(self):
+        super().setUp()
+        self.writeRules([])
+
+    def test_inert_text_is_not_run(self):
+        for c in (r'grep -n "^- \*\*\`fnreplace\|^- \*\*\`fngraph" README.md; git status',
+                  r'''grep -aoE "[^\"'\` ]{0,80}(a|b)[^\"'\`]{0,120}" f''',
+                  "echo '`sudo reboot`' '$(rm /etc/foo)'", r'echo "\$(sudo reboot)"',
+                  "ls # `sudo reboot`\ngit status"):
+            self.assertNotEqual(self.decide(c), "ask", c)
+
+    def test_live_substitutions_still_judged(self):
+        for c in ('echo "$(sudo reboot)"', "echo `sudo reboot`", "echo \"it's $(sudo reboot)\"",
+                  "ls # it's\necho $(sudo reboot)", "echo \"$(grep \"it's\" f)\" $(sudo reboot) 'x'",
+                  "echo $'a\\'b' $(sudo reboot) 'x'", "echo \\' $(sudo reboot) \\'",
+                  "echo `ls # c` $(sudo reboot)", "echo ${#x} $(sudo reboot)",
+                  "echo '$(sudo reboot)' | bash", "bash <<< '$(sudo reboot)'",
+                  "find . -exec sh -c '$(sudo reboot)' ';'", "trap 'x=$(sudo reboot)' EXIT"):
+            self.assertEqual(self.decide(c), "ask", c)
+
+
+class TestClaudeFiles(GuardTest):
+    """Drives the real Pre/Post handlers around real commands."""
+
+    def setUp(self):
+        super().setUp()
+        # not under a tmp dir: rm there needs no rule
+        self.work = os.path.realpath(tempfile.mkdtemp(prefix=".testwork-", dir=ROOT))
+        self.addCleanup(shutil.rmtree, self.work)
+        self.n = 0
+        self.rules(claude="created")
+
+    def rules(self, **cond):
+        kinds = ("rm", "script", "chmod", "edit")
+        self.writeRules([{"decision": "allow", "kind": k, "match": self.work + "/**", **cond}
+                         for k in kinds if not (k == "rm" and cond["claude"] != "created")])
+
+    def path(self, name):
+        return os.path.join(self.work, name)
+
+    def make(self, name, text="echo hi\n"):
+        with open(self.path(name), "w") as f:
+            f.write(text)
+
+    def call(self, cmd):
+        """Pre, run it for real, Post."""
+        self.n += 1
+        tid = f"t{self.n}"
+        decision = self.pre(cmd, tid, cwd=self.work)
+        subprocess.run(["bash", "-c", cmd], cwd=self.work, check=True, capture_output=True)
+        time.sleep(0.02)
+        self.run_(hook.handlePost, {"tool_use_id": tid, "session_id": "S"})
+        return decision
+
+    def ask(self, cmd):
+        return self.decide(cmd, cwd=self.work) == "ask"
+
+    def test_created_then_changed_by_calls(self):
+        self.call("echo 'echo a' > a.sh")
+        for cmd in ("rm a.sh", "bash a.sh", "chmod +x a.sh"):
+            self.assertEqual(self.decide(cmd, cwd=self.work), "allow", cmd)
+        self.call("""python3 -c "open('a.sh','a').write('echo b')" """)
+        self.call("sed -i s/a/c/ a.sh")
+        self.assertEqual(self.decide("rm a.sh", cwd=self.work), "allow")
+        self.assertEqual(self.decide("chmod +x a.sh && bash a.sh", cwd=self.work), "allow")
+
+    def test_my_files_stay_mine(self):
+        self.make("mine.sh")
+        self.call("sed -i s/hi/yo/ mine.sh")  # a new inode, but it existed before
+        self.assertTrue(self.ask("rm mine.sh"))
+        self.assertTrue(self.ask("bash mine.sh"))
+        time.sleep(0.1)
+        self.call("""python3 -c "import os; os.rename('mine.sh','moved.sh')" """)
+        self.assertTrue(self.ask("rm moved.sh"))  # older creation time
+
+    def test_changed_outside_a_call(self):
+        self.call("echo x > a.txt")
+        with open(self.path("a.txt"), "a") as f:
+            f.write("my note")
+        self.assertTrue(self.ask("rm a.txt"))
+        self.call("echo more >> a.txt")
+        self.assertTrue(self.ask("rm a.txt"))
+
+    def test_outside_content(self):
+        self.make("src", "echo hi\n")
+        self.call("cp src copy.sh")
+        self.assertTrue(self.ask("rm copy.sh"))
+        self.call("echo 'echo a' > a.sh")
+        self.assertTrue(self.ask("cp src a.sh && bash a.sh"))
+        self.assertTrue(self.ask("cat src > a.sh && bash a.sh"))
+        self.assertTrue(self.ask("cat src >> a.sh; rm a.sh"))
+        self.call("cp src a.sh")
+        self.assertTrue(self.ask("bash a.sh"))
+
+    def test_other_session_and_plain_files_only(self):
+        self.call("echo x > a.txt; mkdir d; ln -s a.txt link")
+        self.assertEqual(self.decide("rm a.txt", cwd=self.work, session="other"), "ask")
+        for cmd in ("rm link", "rm -r d", "rm *.txt", "sudo rm a.txt"):
+            self.assertTrue(self.ask(cmd), cmd)
+
+    def test_within_and_any_content(self):
+        self.call("echo x > a.log")
+        self.rules(claude="created", within="1h")
+        self.assertFalse(self.ask("rm a.log"))
+        self.rules(claude="created", within="0s")
+        self.assertTrue(self.ask("rm a.log"))
+        self.make("b", "")
+        with open(self.path("a.log"), "a") as f:  # a background job writing later
+            f.write("output")
+        self.writeRules([{"decision": "allow", "kind": "rm", "match": "**", "claude": "created",
+                          "anyContent": True}])
+        self.assertFalse(self.ask("rm a.log"))
+        self.assertTrue(self.ask("rm b"))
+
+    def test_match_path_and_defer(self):
+        self.call("echo 'echo a' > a.sh; echo x > b.txt")
+        self.writeRules([{"decision": "defer", "kind": "script", "match": "**/*.sh",
+                          "claude": "created"},
+                         {"decision": "allow", "kind": "rm", "match": "**/*.log", "claude": "created"}])
+        self.assertIsNone(self.decide("bash a.sh", cwd=self.work))
+        self.assertTrue(self.ask("rm b.txt"))
+
+    def test_risky_scripts(self):
+        for i, body in enumerate(("sudo reboot", "rm -rf ~/x", "git push -f", "shutil.rmtree(p)")):
+            self.call(f"echo '{body}' > r{i}.sh")
+            self.assertTrue(self.ask(f"bash r{i}.sh"), body)
+        self.call("echo 'rm -rf /tmp/x' > ok.sh")
+        self.assertFalse(self.ask("bash ok.sh"))
+
+    def test_edit_tool(self):
+        self.n += 1
+        d = {"tool_use_id": "w", "session_id": "S", "cwd": self.work}
+        self.run_(hook.handlePre, {**d, "tool_name": "Write",
+                                   "tool_input": {"file_path": self.path("n.md")}})
+        self.make("n.md")
+        self.run_(hook.handlePost, d)
+        self.assertEqual(hook.decideEdit("Edit", self.path("n.md"), "/", "S")[0], "allow")
+        self.make("other.md")
+        self.assertEqual(hook.decideEdit("Edit", self.path("other.md"), "/", "S")[0], "ask")
+
+    def test_approved_script_counts_as_edited(self):
+        self.rules(claude="edited")
+        self.make("s.sh")
+        self.assertTrue(self.ask("bash s.sh"))
+        self.assertEqual(self.call("bash s.sh"), "ask")  # it ran: approved
+        self.call("echo 'echo more' >> s.sh")
+        self.assertFalse(self.ask("bash s.sh"))
+        self.assertTrue(self.ask("rm s.sh"))
+
+    def test_bad_rules_rejected(self):
+        for bad in ({"kind": "rm"}, {"kind": "rm", "claude": "edited"}, {"kind": "cmd", "claude": "created"},
+                    {"kind": "script", "within": "1h"}, {"kind": "script", "claude": "created", "within": "soon"}):
+            self.writeRules([{"decision": "allow", "match": "x", **bad}])
+            with self.assertRaises(storage.RulesFileError, msg=bad):
+                storage.loadRules()
 
 
 class TestEdit(GuardTest):

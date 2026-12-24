@@ -160,7 +160,7 @@ ARCHIVE_MAX_USES = 3
 ARCHIVED_SESSION_IDLE_DAYS = 7  # rule of a session archived in the desktop app
 
 
-RULE_KEY_ORDER = ["decision", "kind", "match", "sha", "sudo", "session", "path", "env", "at",
+RULE_KEY_ORDER = ["decision", "kind", "match", "claude", "within", "anyContent", "sha", "sudo", "session", "path", "env", "at",
                   "lastUsed", "uses", "supersededBy", "archivedAt", "from", "preview",
                   "toolUseId", "cmd", "rules"]
 

@@ -4,8 +4,9 @@ import os
 import re
 
 from .defaults import XARGS_VALUE_OPTS, ASSIGN_RE, COMPOSE_READONLY, CONTAINER_DESTRUCTIVE, CONTAINER_READONLY, CONTAINER_TOOLS, EXEC_WRAPPERS, GIT_BRANCH_LIST_FLAGS, GIT_FILTER_OPTS, GIT_KEYWORD, GIT_READONLY, GIT_TAG_LIST_FLAGS, GIT_RISKY, GIT_VALUE_OPTS, GLOB_CHARS, GUARDED, HOME, INTEREST_RE, INTERP_RE, RUN_BOOL_FLAGS, RUN_DROP_VALUE, RUN_KEEP_FLAGS, RUN_KEEP_NETWORK_HOST, RUN_KEEP_VALUE, SAFE_SUDO, SAFE_SUDO_BAD_ARGS, SCRATCH_ROOTS, SHELLS, SIMPLE_WRAPPERS, SSH_FORWARD_OPTS, SSH_LOCAL_EXEC_OPTIONS, SSH_VALUE_OPTS, SUDO_ENV_FLAGS, SUDO_OK_FLAGS, TRIVIAL
+from .ledger import resolve
 from .util import sha
-from .parse import Ask, commandSubstitutions, joinWords, splitCommands, stripHeredocs, stripRedirects, stripWrappers, tokenize
+from .parse import Ask, commandSubstitutions, joinWords, maskInertSubstitutions, splitCommands, stripHeredocs, stripRedirects, stripWrappers, tokenize
 from .rules import lookup, ruleMatches, textMatches
 
 
@@ -26,9 +27,14 @@ def realRoots():
 class Part:
     """One guarded subcommand needing a rule."""
 
-    def __init__(self, kind, match, desc, sha=None, sudo=None, preview=None):
+    def __init__(self, kind, match, desc, sha=None, sudo=None, preview=None, path=None,
+                 action=None, optional=False):
         self.kind, self.match, self.desc = kind, match, desc
         self.sha, self.sudo, self.preview = sha, sudo, preview
+        # for rules with a "claude" condition: the local file acted on and how
+        self.path, self.action = path, action
+        self.prov = None  # ledger.provenance(path)
+        self.optional = optional  # never asks by itself; without a rule it's left to settings
         self.env = None  # None = here (currentEnv()); "ssh:[user@]host[:port]" for remote parts
 
 
@@ -43,6 +49,7 @@ class Ctx:
         self.sshHeredocs = []      # heredoc bodies whose command line mentions ssh
         self.nCommands = 0
         self.gitAuth = set()       # {"commit", "push"} authorized by the user's last message
+        self.external = False      # brings in content from elsewhere: no "claude" rules
         self.gitAsks = []          # (reason, git Part or None): git operations not authorized
         self.grantCmds = []        # session-granted command patterns
         self.rules = []
@@ -149,7 +156,8 @@ def addEdit(path, ctx, sudo=False, how="edit"):
             p = os.path.realpath(p) if os.path.lexists(p) else \
                 os.path.join(os.path.realpath(os.path.dirname(p)), os.path.basename(p))
         ctx.parts.append(Part("edit", p, f"{'sudo ' if sudo else ''}{how} of {p}",
-                              sudo=True if sudo else None))
+                              sudo=True if sudo else None, path=p,
+                              action=None if ctx.remote else "edit"))
 
 
 SED_ARG_OPTS = {"-e", "-f", "-l", "--expression", "--file", "--line-length"}
@@ -260,8 +268,26 @@ def _sedUnknown(args, ctx, sudo, words):
     return True
 
 
-def addCmdPart(words, desc, ctx):
-    ctx.parts.append(Part("cmd", joinWords(words), desc))
+def addCmdPart(words, desc, ctx, **extra):
+    ctx.parts.append(Part("cmd", joinWords(words), desc, **extra))
+
+
+# modes that can't make a file setuid or writable by others
+SAFE_CHMOD_RE = re.compile(r"[ugoa]*\+[rx]+|u\+[rwx]+|0?[67][045][045]")
+
+
+def checkChmod(args, ctx):
+    """chmod of named files, so a chmod rule can cover it. False = not that simple."""
+    if len(args) < 2 or not SAFE_CHMOD_RE.fullmatch(args[0]) \
+            or any(f.startswith("-") or set(f) & GLOB_CHARS for f in args[1:]):
+        return False
+    try:
+        paths = [resolve(absPath(f, ctx)) for f in args[1:]]
+    except Ask:
+        return False
+    ctx.parts += [Part("chmod", f"chmod {args[0]} {p}", f"chmod {args[0]} of {p}", path=p,
+                       action="chmod", optional=True) for p in paths]
+    return True
 
 
 def checkRm(words, ctx, prefix=()):
@@ -292,7 +318,10 @@ def checkRm(words, ctx, prefix=()):
         if flagsOk and underRoot and not isDenied(Part("cmd", joinWords(head + [a]), ""), ctx):
             continue  # deny rules still win inside tmp dirs
         where = " (not inside a tmp dir)" if flagsOk else ""
-        addCmdPart(head + [a], f"{joinWords(head)} {p}{where}", ctx)
+        # a "claude" rule can only vouch for one plain local file
+        single = flagsOk and not ctx.remote and not set(a) & GLOB_CHARS and not a.endswith("/")
+        addCmdPart(head + [a], f"{joinWords(head)} {p}{where}", ctx, sudo=True if prefix else None,
+                   path=resolve(a) if single else None, action="rm" if single else None)
 
 
 def checkScriptFile(path, underSudo, ctx):
@@ -306,7 +335,7 @@ def checkScriptFile(path, underSudo, ctx):
         return
     who = "sudo " if underSudo else ""
     ctx.parts.append(Part("script", path, f"{who}run of script {path}",
-                          sha=sha(content), sudo=underSudo))
+                          sha=sha(content), sudo=underSudo, path=path, action="script"))
 
 
 def interpFlags(name, which):
@@ -625,12 +654,22 @@ def analyzeCommand(words, ctx, depth):
         analyzeCommand(inner, ctx, depth)
         return
 
+    if name == "flock":
+        inner, script = flockCommand(args)
+        if script is not None:
+            if depth > 3:
+                raise Ask("nesting too deep")
+            analyzeScript(script, ctx, depth + 1)
+        elif inner:
+            analyzeCommand(inner, ctx, depth)
+        return
+
     if name in EXEC_WRAPPERS:
         j = 0
         while j < len(args) and (args[j].startswith("-") or ASSIGN_RE.match(args[j])
                                  or (name == "timeout" and re.fullmatch(r"[\d.]+[smhd]?", args[j]))):
             j += 1
-        if name in ("watch", "flock") and any(INTEREST_RE.search(a) for a in args):
+        if name == "watch" and any(INTEREST_RE.search(a) for a in args):
             raise Ask(f"{name} running a guarded command")
         if args[j:]:
             analyzeCommand(args[j:], ctx, depth)
@@ -691,6 +730,9 @@ def analyzeCommand(words, ctx, depth):
         checkContainer(words, ctx, ())
         return
     if name in ("sed", "perl", "tee") and checkEditCmd(name, args, ctx):
+        return
+    if name == "chmod" and not ctx.remote and any(r.get("kind") == "chmod" for r in ctx.rules) \
+            and checkChmod(args, ctx):
         return
     if INTERP_RE.match(name):
         checkScriptRun(name, args, ctx, False, words)
@@ -765,6 +807,31 @@ def checkGit(args, ctx):
     ctx.gitAsks.append((why, part))
 
 
+def flockCommand(args):
+    """What flock runs: (words, None) for `flock FILE cmd...`, (None, script) for
+    `flock FILE -c script`, (None, None) if nothing (`flock 9`)."""
+    j = 0
+    while j < len(args) and args[j].startswith("-") and args[j] != "--":
+        a = args[j]
+        # -w/-E (also ending a cluster like -nw) and their long forms take the next word
+        takesValue = a in ("--timeout", "--wait", "--conflict-exit-code") \
+            or re.fullmatch(r"-[sxeunoF]*[wE]", a)
+        j += 2 if takesValue else 1
+    if args[j:j + 1] == ["--"]:
+        j += 1
+    rest = args[j + 1:]  # after the lock file
+    if rest[:1] in (["-c"], ["--command"]):
+        return None, rest[1] if len(rest) > 1 else ""
+    return rest or None, None
+
+
+# hands quoted text to a shell that isn't unwrapped here (| sh, sh <<<, -exec sh, trap):
+# then quoting doesn't make a substitution inert
+_SH = r"(?:\S*/)?(?:ba|z|da)?sh\b"
+FEEDS_SHELL_RE = re.compile(rf"\|&?\s*(?:sudo\s+)?{_SH}|(?<![\w.-]){_SH}[^|;&\n]*<<<"
+                            rf"|-(?:exec|ok)(?:dir)?\s+{_SH}|(?<![\w.-])trap\s")
+
+
 def analyzeScript(cmd, ctx, depth=0):
     cmd, bodies = stripHeredocs(cmd)
     ctx.heredocBodies += [b for _, b in bodies]
@@ -774,14 +841,16 @@ def analyzeScript(cmd, ctx, depth=0):
                 and re.search(r"(^|[\s;&|(])(bash|sh|zsh|dash|sudo)\b", line) \
                 and not re.search(r"\bssh\b", line):
             raise Ask("heredoc shell script containing sudo/rm")
-    subs = re.findall(r"\$\(([^()]*)\)|`([^`]*)`", cmd)
-    if len(subs) < cmd.count("$(") + cmd.count("`") // 2:
+    live = cmd if FEEDS_SHELL_RE.search(cmd) else maskInertSubstitutions(cmd)
+    subs = [cmd[slice(*m.span(1 if m[1] is not None else 2))]
+            for m in re.finditer(r"\$\(([^()]*)\)|`([^`]*)`", live)]
+    if len(subs) < live.count("$(") + live.count("`") // 2:
         ctx.allTrivial = False  # nested/unparsed substitution: leave to settings rules
     for sub in subs:
         # judged like any other command: a trivial one ($(ls x | head -1)) keeps allTrivial
         if depth > 3:
             raise Ask("nesting too deep")
-        analyzeScript(sub[0] or sub[1], ctx, depth + 1)
+        analyzeScript(sub, ctx, depth + 1)
     cmds = splitCommands(tokenize(cmd))
     if depth == 0:
         ctx.nCommands += len(cmds)

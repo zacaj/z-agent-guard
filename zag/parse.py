@@ -91,6 +91,69 @@ def newlinesToSemicolons(cmd):
     return "".join(out)
 
 
+def maskInertSubstitutions(cmd):
+    """cmd with every $ and backtick that the shell won't act on (escaped, single-quoted
+    or in a comment) replaced by "_", same length. Quoting restarts inside $(...) and
+    backticks. If the quoting doesn't balance, cmd is returned unchanged, so anything
+    that looks like a substitution is still judged."""
+    out = list(cmd)
+    stack = [["", 0]]  # [opener: "" top level, '"', "(" for $(...), "`"], open parens]
+    i, n = 0, len(cmd)
+
+    def mask(a, b):
+        for k in range(a, b):
+            if out[k] in "$`":
+                out[k] = "_"
+
+    while i < n:
+        c, top = cmd[i], stack[-1]
+        if c == "\\":
+            mask(i + 1, min(i + 2, n))
+            i += 2
+            continue
+        if c == "`":
+            if top[0] == "`":
+                stack.pop()
+            else:
+                stack.append(["`", 0])
+        elif cmd.startswith("$(", i):
+            stack.append(["(", 0])
+            i += 2
+            continue
+        elif top[0] == '"':
+            if c == '"':
+                stack.pop()
+        elif c == '"':
+            stack.append(['"', 0])
+        elif c == "'" or cmd.startswith("$'", i):
+            ansi = c == "$"  # $'...' has backslash escapes, '...' doesn't
+            j = i + (2 if ansi else 1)
+            while j < n and cmd[j] != "'":
+                j += 2 if ansi and cmd[j] == "\\" else 1
+            if j >= n:
+                return cmd
+            mask(i + 1, j)
+            i = j + 1
+            continue
+        elif c == "#" and (i == 0 or cmd[i - 1] in " \t\n;&|("):
+            j = cmd.find("\n", i)
+            if top[0] == "`" and "`" in cmd[i:j if j >= 0 else n]:
+                j = cmd.index("`", i)  # a closing backtick ends the comment too
+            j = j if j >= 0 else n
+            mask(i, j)
+            i = j
+            continue
+        elif c == "(":
+            top[1] += 1
+        elif c == ")":
+            if top[1]:
+                top[1] -= 1
+            elif top[0] == "(":
+                stack.pop()
+        i += 1
+    return "".join(out) if len(stack) == 1 else cmd
+
+
 def tokenize(cmd):
     cmd = newlinesToSemicolons(cmd.replace("\\\n", " "))
     cmd = NOISE_REDIRECT_RE.sub(" ", cmd)
